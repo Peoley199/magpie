@@ -35,7 +35,7 @@ var Keys = []string{
 	// the menu bar's allowance cards
 	"trayUsages", "trayUsage", "trayUsageEvery", "trayNoLogos", "trayAnthropicMark", "trayNoBird", "trayNoNumber", "trayPace", "trayNoCost", "trayWindows",
 	// usage and alerts
-	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "turnDoneAlert", "maskAlert",
+	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "cardHide", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "turnDoneAlert", "maskAlert",
 	// network
 	"proxy", "pluginProxy", "updateProxy", "updateSource",
 	// privacy
@@ -45,7 +45,7 @@ var Keys = []string{
 	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
 	// models: replies, vision, images, search
-	"replyModel", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap",
+	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap",
 	"vision", "visionEffort", "imageGen", "videoGen", "imageTimeout", "imageResolution", "classifyTimeout",
 	// what every routing group does that says nothing of its own
 	"groupSink", "groupFirstToken", "groupPatience",
@@ -195,6 +195,11 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["noAutoDownload"]; !sent {
 		in.NoAutoDownload = cur.NoAutoDownload
 	}
+	// nor whether replies ask for a shorter final answer, drawn by the
+	// gateway's settings script (#8530)
+	if _, sent := fields["conciseOutput"]; !sent {
+		in.ConciseOutput = cur.ConciseOutput
+	}
 	// nor the time zone, saved by its own row (JackyFill on X)
 	if _, sent := fields["timeZone"]; !sent {
 		in.TimeZone = cur.TimeZone
@@ -314,6 +319,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["inUncached"]; !sent {
 		in.InUncached = cur.InUncached
 	}
+	// nor what the allowance cards leave off (Yi_timeL on X)
+	if _, sent := fields["cardHide"]; !sent {
+		in.CardHide = cur.CardHide
+	}
 	in.AgentOrder, in.AgentsHidden, in.AgentsShown, in.AgentsHere = cur.AgentOrder, cur.AgentsHidden, cur.AgentsShown, cur.AgentsHere
 	in.Window, in.WindowMaximised, in.WindowAt = cur.Window, cur.WindowMaximised, cur.WindowAt // the window's own, as it was last resized and moved
 	in.OnTop = cur.OnTop                                                                       // and pinned on top, by its title bar's pin (window/ontop)
@@ -359,6 +368,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.RouterNote = cur.RouterNote               // set on its own (the Library's servers/hub-note)
 	in.RouterAllTools = cur.RouterAllTools       // set on its own (the Library's servers/hub-tools)
 	in.RouterNoCode = cur.RouterNoCode           // set on its own (the Library's servers/hub-code)
+	in.MCPTelemetry = cur.MCPTelemetry           // set on its own (the Library's servers/no-track)
 	in.GitHubToken = cur.GitHubToken             // set on its own (github-token), never sent to the page
 	in.ProxyCustom = cur.ProxyCustom             // set by settings.Save from the proxy, never by the page
 	in.PluginProxyCustom = cur.PluginProxyCustom // and plugin downloads' from theirs

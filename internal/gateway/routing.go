@@ -546,6 +546,11 @@ const (
 	// failOffline: this computer had no network (offline.go) — nothing
 	// reached the vendor, so the next one is asked, and nobody rests
 	failOffline = "offline"
+	// failUnreached: a subscription account's request got no reply, its
+	// connection to the vendor's host broken or never made (unreached.go)
+	// — the way there failed, not the account, so nobody rests; the same
+	// one is asked again once, then those that go another way
+	failUnreached = "unreached"
 	// failOverflow: the conversation is too long for the member's model
 	// (#700) — another member, with room for it, is asked, and nobody rests
 	failOverflow = "overflow"
@@ -779,7 +784,13 @@ func failureOf(c candidate, status int, body []byte) string {
 	if grokBalanceOut(c.p, status, body) {
 		return failQuota
 	}
-	return failure(status, body)
+	f := failure(status, body)
+	if f == failOther && unreached(c, status, body) {
+		// no reply from the account's host: the way there, not the
+		// account (unreached.go)
+		return failUnreached
+	}
+	return f
 }
 
 // Grok Build's 402 for a plan's allowance spent says "Grok Build usage
@@ -1086,6 +1097,33 @@ func renewed(agent, user string) {
 	liftRests(agent, user, false)
 }
 
+// eased has the rests out of quota (or a ChatGPT account's credit, as
+// liftRests) that a vendor gave the time of asked once again
+// (askOnRenewalLocked) when a reading finds room for the rest's model
+// that the reading before didn't show: the account's window clearly
+// roomier, though not renewed by renewed's rule (a plan upgraded, or a
+// reset moved sooner, with no reading having found the window full
+// first), or a reading the user asked for of an account routing reads
+// nothing of (agy-cli's). mayne_wong on X: an agy-cli account refused
+// till a reset 115h on, its plan upgraded, answered that refusal locally
+// till magpie restarted. A rest of a model the reading still finds full
+// is not asked; nothing is lifted: refused again, the new rest holds as
+// the vendor says.
+func eased(agent, user string, room func(model string) bool) {
+	restingUntil.Lock()
+	defer restingUntil.Unlock()
+	now := time.Now()
+	for k, r := range restingUntil.note {
+		if r.agent != agent || !strings.EqualFold(r.user, user) || !(r.Why == failQuota || r.Why == failCredit && agent == "codex") || r.By != "resets" && r.By != "retry-after" {
+			continue
+		}
+		if !room(r.Model) {
+			continue
+		}
+		askOnRenewalLocked(k, r, now)
+	}
+}
+
 // restarted lifts what a reading's word alone may not: the rests the
 // vendor itself gave the time of. Told as renewed is, when a window
 // stands started again in fact, or a reset was spent.
@@ -1183,6 +1221,7 @@ func creditsKnown(agent, user string) {
 func init() {
 	provider.OnRenewed(renewed)
 	provider.OnStarted(restarted)
+	provider.OnEased(eased)
 	provider.OnCredits(creditsKnown)
 }
 
@@ -1796,6 +1835,14 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// was, and is asked again once the network is back (offline.go)
 		return Rest{Why: failOffline, Status: status, By: "off", Until: now}
 	}
+	if why == failUnreached {
+		// a subscription account's request got no reply from its
+		// vendor's host (unreached.go): every account of it goes the same
+		// way and would have failed the same. Rested, each one asked in
+		// turn sat out a minute and more for the network's doing (Conan
+		// on Discord: six ChatGPT Team accounts "502 · failed" on EOF)
+		return Rest{Why: failUnreached, Status: status, By: "off", Until: now}
+	}
 	if lanUnreached(c, status, body) {
 		// a Remote magpie on a network this computer isn't on now: it
 		// is passed over while it can't be reached, and asked again the
@@ -2355,9 +2402,32 @@ var antigravityPoolQuota = lazyre.New(`(?i)\b(?:individual|third-party) quota re
 // the rest by, and the refusal's own words are what tell it. Only a
 // Google sign-in's (googleSignIn): another vendor's "individual quota
 // reached" says nothing of pools, and rests what it always did.
+//
+// A relay that serves an agy-cli account behind a key (an OpenAI-compatible
+// provider of its own name, another magpie behind a relay that drops
+// magpie's headers) passes the same refusal on in the plugin's own framing,
+// "agy bridge: Antigravity quota reached: …" (agyBridgeQuota), or Code
+// Assist's "exhausted your capacity on this model". That is the model's
+// pool upstream too, not the key's allowance at the relay, so it rests the
+// model on that key (mayne_wong on X, magpie 0.1.5515: a relay's "agy
+// bridge … out of its allowance" 429 rested the whole key for 115h, and
+// every other model on it was answered the kept 429). Antigravity's bare
+// words from any other provider still rest what they always did.
 func antigravityPoolSpent(c candidate, why string, body []byte) bool {
-	return c.model != "" && (why == failQuota || why == failRate) && googleSignIn(c.p) && antigravityPoolQuota.Match(wordsOf(body))
+	if c.model == "" || why != failQuota && why != failRate {
+		return false
+	}
+	words := wordsOf(body)
+	if googleSignIn(c.p) {
+		return antigravityPoolQuota.Match(words)
+	}
+	return agyBridgeQuota.Match(words)
 }
+
+// agyBridgeQuota is the agy-cli plugin's quota refusal as a relay passes it
+// on ("agy bridge: Antigravity quota reached: Individual quota reached. …
+// Resets in 115h…"), or Code Assist's, which names the model itself.
+var agyBridgeQuota = lazyre.New(`(?i)\bagy bridge: antigravity quota reached: (?:individual|third-party) quota reached\b|\bexhausted your capacity on this model\b`)
 
 // modelLimitedBy is modelLimited, and a Claude account's plain rate limit
 // (claudeModelRate) too, which the reply's headers help tell.
@@ -2759,7 +2829,9 @@ func (c candidate) allowance() (provider.Allowance, bool) {
 func keepRetry(dst, src http.Header, body []byte) {
 	for k, vs := range src {
 		l := strings.ToLower(k)
-		if l == "retry-after" || strings.Contains(l, "ratelimit") && strings.Contains(l, "reset") {
+		// retry-after-ms too, which OpenCode's gateway can send and
+		// OpenCode reads first (retryAfterSaid)
+		if l == "retry-after" || l == "retry-after-ms" || strings.Contains(l, "ratelimit") && strings.Contains(l, "reset") {
 			dst[k] = vs
 		}
 	}
@@ -2875,7 +2947,16 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 // longest wait: the time a limit's notice is shown till (limitEnd).
 func retryAfterSaid(h http.Header, now time.Time) time.Duration {
 	var d time.Duration
-	if v := h.Get("Retry-After"); v != "" {
+	// retry-after-ms first, as OpenCode's client reads its gateway's
+	// refusals (packages/ai/src/route/executor.ts, retryAfterMs, v2.4.4)
+	// and OpenAI's and Anthropic's SDKs read theirs: a free model Zen
+	// refused for 90 seconds rested 15 minutes (CorrectRoad on X)
+	if v := h.Get("Retry-After-Ms"); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 && !math.IsInf(n, 0) {
+			d = time.Duration(min(n, float64(math.MaxInt64/int64(time.Millisecond))) * float64(time.Millisecond))
+		}
+	}
+	if v := h.Get("Retry-After"); v != "" && d <= 0 {
 		if n, err := strconv.ParseFloat(v, 64); err == nil {
 			d = time.Duration(n * float64(time.Second))
 		} else if t, err := http.ParseTime(v); err == nil {
