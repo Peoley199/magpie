@@ -79,6 +79,9 @@ type message struct {
 	// Loads is a "load" event's models and how busy each is, a percent;
 	// -1 clears one (magpie.load in host.js)
 	Loads map[string]float64 `json:"loads"`
+	// Tags is a "tag" event's models and the tag each shows now, "" for
+	// none; nil gives the model its listed tag back (magpie.tag in host.js)
+	Tags map[string]*string `json:"tags"`
 	// Usage is a "usage" event's request, one the plugin sent its vendor
 	// on its own (magpie.usage in host.js)
 	Usage *OwnCall `json:"usage"`
@@ -803,6 +806,32 @@ func OnListed(f func()) {
 	onListedMu.Unlock()
 }
 
+var (
+	onRelistedMu sync.Mutex
+	onRelisted   []func(before, now []Provider)
+)
+
+// OnRelisted registers f to be told the providers kept before and those
+// kept now each time the listing in the background, after a sign-in, a
+// sign-out, a plugin's change or its options (Cached), keeps another
+// list. f runs before that listing is done (Refreshed), so a model gone
+// with a removed account has left the picks by then. A listing asked for
+// (Providers: Fetch models, the hourly relist) is its caller's to compare.
+func OnRelisted(f func(before, now []Provider)) {
+	onRelistedMu.Lock()
+	onRelisted = append(onRelisted, f)
+	onRelistedMu.Unlock()
+}
+
+func relisted(before, now []Provider) {
+	onRelistedMu.Lock()
+	fs := append([]func(before, now []Provider){}, onRelisted...)
+	onRelistedMu.Unlock()
+	for _, f := range fs {
+		f(before, now)
+	}
+}
+
 func listed() {
 	changedNow()
 	onListedMu.Lock()
@@ -885,9 +914,7 @@ func tell(f func()) {
 func Restart() {
 	// the next host loads the plugins as they are now: what this magpie
 	// installed is not another magpie's change (checkList)
-	listSeen.Lock()
-	listSeen.stamp, listSeen.set = seenStamp(), true
-	listSeen.Unlock()
+	seeList(true)
 	hostMu.Lock()
 	h := current
 	current = nil
@@ -1231,6 +1258,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		output.ErrRead()
 	}()
 
+	forgetTags() // a tag is what the running plugin says, before it says any
 	go h.read(output.Out)
 	go h.reap()
 	go h.writerLoop()
@@ -1261,6 +1289,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	if catalogPath == "" {
 		catalogPath = catalog.CachePath()
 	}
+	opts := settings.Load().PluginOptions
 	err = h.call(ictx, "init", map[string]any{
 		"authPath":      AuthPath(),
 		"modelsDevPath": catalogPath,
@@ -1268,7 +1297,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"directory":     settings.Dir(),
 		"config":        l.Config,
 		"prefer":        l.Prefer,
-		"options":       settings.Load().PluginOptions,
+		"options":       opts,
 		"plugins":       items,
 		"loadMillis":    pluginLoadWait.Milliseconds(),
 		"listMillis":    pluginListWait.Milliseconds(),
@@ -1285,6 +1314,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		return nil, crashed, fmt.Errorf("starting plugins: %w", err)
 	}
 	h.loaded = res.Plugins
+	noteHanded(opts)
 	noteTools(res.Plugins)
 	noteSearches(res.Plugins)
 	for _, p := range res.Plugins {
@@ -1399,8 +1429,15 @@ func drainStderr(r io.Reader) {
 	io.Copy(io.Discard, r)
 }
 
+// readBuf is the size of the reader on the host's stdout. host.js sends a
+// reply's bytes in frames of at most 64 KiB (MAX_FRAME), ~88 KB once in
+// base64 and a chunk line, so one ReadSlice holds every frame; a longer
+// line is read in parts by readLine. It was 1 MiB, held by every host for
+// as long as it ran, and written through by a stream's frames.
+const readBuf = 128 << 10
+
 func (h *host) read(out io.Reader) {
-	r := bufio.NewReaderSize(out, 1<<20)
+	r := bufio.NewReaderSize(out, readBuf)
 	for {
 		line, err := readLine(r, h.lineLimit())
 		if len(line) > 0 {
@@ -1508,7 +1545,9 @@ func (h *host) dispatch(m message) {
 				tell(func() { f(m.Provider, m.Account, m.Said) })
 			}
 		case "load":
-			noteLoads(m.Provider, m.Loads, time.Now())
+			noteLoads(m.Provider, m.Account, m.Loads, time.Now())
+		case "tag":
+			noteTags(m.Provider, m.Tags)
 		case "usage":
 			onUsageMu.Lock()
 			f := onUsage
@@ -2163,11 +2202,19 @@ func hostEnv(env []string) []string {
 			out = append(out, "MAGPIE_"+k+"="+v)
 		case "MAGPIE_ADDR":
 			// an empty one is Settings' (hostAddr)
+		case "MAGPIE_EXE":
+			// this magpie's own, below
 		default:
 			out = append(out, e)
 		}
 	}
-	return append(out, "MAGPIE_ADDR="+addr)
+	out = append(out, "MAGPIE_ADDR="+addr)
+	// a plugin that drives an agent's interactive mode runs
+	// `$MAGPIE_EXE tui-helper` (internal/tuihelper) for its terminal
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, "MAGPIE_EXE="+exe)
+	}
+	return out
 }
 
 // Fetch sends r through the provider's plugin — its loader's fetch, or

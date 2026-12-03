@@ -173,6 +173,19 @@ func LoginUsageShown(ctx context.Context, agent string) map[string]SubscriptionQ
 }
 
 func loginUsageShown(ctx context.Context, agent string) map[string]SubscriptionQuota {
+	// agy's usage is read only when the user refreshes it: its rows show
+	// what was kept, and an account agy isn't on with none says only the
+	// one agy is on is read (agy_asked.go)
+	if pp, ok := pluginOfAgent(agent); ok && pp.ID == agyCLIID && !settings.AccountDiscoveryOff() {
+		ls := pluginAskableLogins(pp)
+		out := keptAgyUsage(ls)
+		for _, l := range ls {
+			if _, ok := out[l.User]; !ok {
+				out[l.User] = SubscriptionQuota{Provider: PluginID(pp.ID), User: l.User, Windows: []QuotaWindow{}, Error: errAgyNotOn}
+			}
+		}
+		return out
+	}
 	if !settings.AccountDiscoveryOff() && leftAlone(agent) {
 		if logins, ok := usageLogins(agent); ok {
 			return keptLoginUsage(logins)
@@ -244,6 +257,10 @@ func loginUsageOf(ctx context.Context, agent string, only map[string]bool) (map[
 	}
 	out := map[string]SubscriptionQuota{}
 	logins, ok := usageLogins(agent)
+	switching := isAgySwitchReading(ctx)
+	if pp, isPlugin := pluginOfAgent(agent); switching && isPlugin && pp.ID == agyCLIID {
+		logins, ok = pluginAskableLogins(pp), true
+	}
 	if !ok {
 		return out, asked, states
 	}
@@ -269,7 +286,8 @@ func loginUsageOf(ctx context.Context, agent string, only map[string]bool) (map[
 	}
 	wg.Wait()
 	usageRead(agent, out) // a window not started: the warm-up looks now
-	if len(out) > 0 {
+	// Switch automatically's reading is its own: no quota history shows it
+	if len(out) > 0 && !switching {
 		// the batch's readings are points of each account's quota history
 		// too, as a Usage-page reading is: a magpie only ever serving
 		// other magpies has nobody on its Usage page, and its quota

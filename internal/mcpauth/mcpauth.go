@@ -167,7 +167,8 @@ func retryWait(at time.Time) time.Duration {
 }
 
 // ErrNoSignIn is a server that answered an agent's first request without
-// asking for a sign-in: it works as it is. One that takes a key as a header
+// asking for a sign-in and names no authorization server in RFC 9728
+// metadata: it works as it is. One that takes a key as a header
 // takes it in Headers; one that signs in only at another address (Exa's
 // mcp.exa.ai/mcp?login) is signed in to there. The GUI has it in Chinese.
 var ErrNoSignIn = errors.New("this server already works without signing in, so there is nothing to sign in to: the agents given it can use it as it is. A key it takes goes in Headers; a server that signs in at another address (as Exa's ?login) needs that URL")
@@ -1021,10 +1022,17 @@ func discover(ctx context.Context, serverURL string) (meta, error) {
 	}
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
-	if resp.StatusCode/100 == 2 {
-		return meta{}, ErrNoSignIn
+	// A server that answers initialize without a token may still ask for
+	// one later: Google Workspace's (calendarmcp.googleapis.com/mcp/v1 and
+	// its siblings) and Colab's answer initialize and tools/list 200 and
+	// only tools/call 401 (#7751). Its RFC 9728 metadata says so, and is
+	// read below; only a server with none works as it is. A 2xx carries no
+	// challenge to read.
+	open := resp.StatusCode/100 == 2
+	var metadataURL, scope string
+	if !open {
+		metadataURL, scope = challenge(resp.Header)
 	}
-	metadataURL, scope := challenge(resp.Header)
 
 	var prm struct {
 		Resource             string   `json:"resource"`
@@ -1046,6 +1054,9 @@ func discover(ctx context.Context, serverURL string) (meta, error) {
 			break
 		}
 	}
+	if open && !found {
+		return meta{}, ErrNoSignIn
+	}
 	m := meta{Resource: serverURL, Scope: scope}
 	issuer := origin(su)
 	if found {
@@ -1057,7 +1068,7 @@ func discover(ctx context.Context, serverURL string) (meta, error) {
 			m.Scope = strings.Join(prm.Scopes, " ")
 		}
 	}
-	var as struct {
+	type authorizationMetadata struct {
 		Issuer        string   `json:"issuer"`
 		Authorize     string   `json:"authorization_endpoint"`
 		Token         string   `json:"token_endpoint"`
@@ -1066,20 +1077,27 @@ func discover(ctx context.Context, serverURL string) (meta, error) {
 		AuthMethods   []string `json:"token_endpoint_auth_methods_supported"`
 		ScopesSupport []string `json:"scopes_supported"`
 	}
+	var as authorizationMetadata
 	iu, err := url.Parse(issuer)
 	if err != nil || iu.Host == "" {
 		return meta{}, fmt.Errorf("the server names an authorization server that isn't a URL (%q)", issuer)
 	}
 	var asTries []string
 	if p := strings.TrimRight(iu.Path, "/"); p != "" {
-		asTries = []string{origin(iu) + "/.well-known/oauth-authorization-server" + p,
-			origin(iu) + "/.well-known/openid-configuration" + p, issuer + "/.well-known/openid-configuration"}
+		asTries = []string{
+			origin(iu) + "/.well-known/oauth-authorization-server" + p,
+			origin(iu) + "/.well-known/openid-configuration" + p,
+			issuer + "/.well-known/openid-configuration",
+			issuer + "/.well-known/oauth-authorization-server",
+		}
 	} else {
 		asTries = []string{issuer + "/.well-known/oauth-authorization-server", issuer + "/.well-known/openid-configuration"}
 	}
 	got := false
 	for _, u := range asTries {
-		if getJSON(ctx, u, &as) && as.Authorize != "" && as.Token != "" {
+		var candidate authorizationMetadata
+		if getJSON(ctx, u, &candidate) && candidate.Authorize != "" && candidate.Token != "" {
+			as = candidate
 			got = true
 			break
 		}
@@ -1129,6 +1147,25 @@ func withOffline(scope string, supported []string) string {
 		return scope
 	}
 	return scope + " offline_access"
+}
+
+// askGoogleForRefreshToken asks Google for a refresh token on every sign-in.
+// A Web OAuth client gets one only with access_type=offline, and a repeat
+// sign-in needs prompt=consent even when the first one already granted the
+// scopes. Google's metadata doesn't list offline_access, so withOffline
+// cannot discover this from scopes_supported.
+func askGoogleForRefreshToken(q url.Values, endpoint *url.URL) {
+	if endpoint == nil || endpoint.Scheme != "https" || !strings.EqualFold(endpoint.Hostname(), "accounts.google.com") {
+		return
+	}
+	q.Set("access_type", "offline")
+	prompts := slices.DeleteFunc(strings.Fields(q.Get("prompt")), func(prompt string) bool {
+		return prompt == "none"
+	})
+	if !slices.Contains(prompts, "consent") {
+		prompts = append(prompts, "consent")
+	}
+	q.Set("prompt", strings.Join(prompts, " "))
 }
 
 func contains(l []string, s string) bool {
@@ -1383,6 +1420,7 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 	for k, v := range q {
 		aq[k] = v
 	}
+	askGoogleForRefreshToken(aq, au)
 	au.RawQuery = aq.Encode()
 
 	f := &flow{done: make(chan struct{}), redirect: redirect, oauth: state, st: State{ID: randomToken(9), Server: name, URL: au.String(), State: "waiting", PasteCallback: true}}

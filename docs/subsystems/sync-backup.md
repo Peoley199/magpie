@@ -21,13 +21,51 @@ clone a working tree or synchronize arbitrary files.
   branch or using the repository's default.
 - [`backup.go`](../../internal/backup/backup.go) owns bundle contents and
   sealing. Sync divides the setup into providers, settings, profiles, agents
-  and library. Each part, provider keys, memory, usage and sign-ins have
-  their own inclusion switches (`Config.syncs`).
+  and library. Each part, provider keys, memory, usage, sign-ins and the
+  agents' own settings have their own inclusion switches (`Config.syncs`).
+- [`agent_files.go`](../../internal/library/agent_files.go) reads and
+  writes the agents' own settings files key by key; see
+  [Agents' own settings, when picked](#agents-own-settings-when-picked).
 - [`plan.go`](../../internal/davsync/plan.go) previews a sync (`Preview`,
   `PreviewWith`), runs the one previewed (`SyncPreviewed`) and undoes the
   last sync that brought parts in (`UndoSync`).
 - [`usage.go`](../../internal/davsync/usage.go) shares separately sealed usage
-  and quota files through a remote's `files` interface.
+  and quota files through a remote's `files` interface. Each computer keeps
+  its last `usage.SharedDays` (90) days on the server and removes the day
+  past them. The others keep a day they brought in after its owner removed
+  it, so Usage's All never loses another computer's oldest days (maoye_eth
+  on X). Only a day inside the window, two days of room left for the
+  owner's time zone, goes here when the server no longer lists it
+  (`TestOtherComputersDaysPastTheWindowStay`).
+  A day also carries `served`, the rids of the calls a plugin listed as its
+  own (`usage.ServedDays`, plugins#1835); a day older than yesterday whose
+  list changed is put again (`usageState.Served`,
+  `TestUsageServedCallsShared`). After each sync `usage.SettleShared`
+  ([`shared_settle.go`](../../internal/usage/shared_settle.go)) counts each
+  reported call once across the kept days: this computer's own row first,
+  then a gateway that served it, then the largest copy (cost, tokens, then
+  the smaller computer id). A copy held back moves to the kept file's
+  `held`, which no reader reads, and comes back when what counted it goes
+  (`TestReportedCallCountedOnceAcrossComputers`,
+  `TestReportedCopiesKeptBeforeSettledOnce`).
+- [`agents.go`](../../internal/davsync/agents.go) puts this computer's
+  agents, with where each keeps its instructions, MCP servers, skills and
+  subagents (`library.Mine`), at `usage/<id>.magpie-agents`, gzipped and
+  sealed as usage is, whenever the library part is synced, sharing usage or
+  not, and following the server or not. It is put when it changes, or
+  weekly so the others can tell a computer still syncing, and looked at
+  every 15 minutes (`agentsEvery`; a forced sync looks at once). A computer
+  writes and removes only its own record; the others' are read (a record
+  must name the id its file does) and kept in `elsewhere.json` for the
+  Library to list (`library.SetElsewhere`; see the
+  [Library](library.md)'s Another synced computer's agents). With the
+  library part off it removes its own record and keeps none of the others';
+  `Off` drops them too. The record and `elsewhere.json` carry the parts
+  each computer leaves out (`libOff`), so skills or MCP servers either
+  side doesn't sync aren't offered across; a part switched here looks
+  again at once. The record is no part of the backup, nor of a
+  sync's hash: a tick for another computer's agent goes in the library as
+  any tick does (`TestAgentOnAnotherComputerThroughSync`).
 - [`restore.go`](../../internal/davsync/restore.go) replaces local parts from
   the remote bundle, first keeping the local setup for Undo.
 - [`backup.go`](../../internal/gui/backup.go), the Settings form in
@@ -46,7 +84,9 @@ network (`LAN`) and the addresses let in to it (`AllowIPs`), the private
 hosts magpie may download from (`FetchPrivate`), the Dock, gateway
 mode, keeping awake, lightweight windows, WSL lookups, account discovery, when
 allowances are read, recording gateway conversations, the Mac terminal a
-session resumes in (`SessionTerminal`) and what the menu bar shows. Launch at
+session resumes in (`SessionTerminal`), what the menu bar shows and a
+container's update webhook (`UpdateHook` and its token, which `Collect`
+leaves out of every bundle, its keys or not). Launch at
 login is the system's own setting (`internal/autostart`) and the listen
 address is `MAGPIE_ADDR`, so neither is in a bundle.
 
@@ -187,6 +227,19 @@ on both sides keeps the newer version while retaining the replaced copy.
 A conditional write refused because another computer committed in between
 is retried through this same merge.
 
+An unchanged file costs a request, not a download: the read is sent with
+the version last seen (`If-None-Match`, or `If-Modified-Since`). A WebDAV
+server that answers that read 403 or 5xx is asked once more without the
+condition: 123pan answers 500 (#4993), and 坚果云 (Nutstore) 403 once the
+file is over about 10 MB, which every sync after the first reported as
+the account not being allowed to change files (#4927). The version saved
+is then marked (`NoCondRead`). From then on, whether the file changed is
+asked of a HEAD, or of PROPFIND's `getetag` when the HEAD says no ETag
+(`dav.same`, compared weakly), and the file is read only when it did
+(`TestSyncNutstoreRefusesConditionalRead`, `TestSync123panConditionalRead`).
+A 403 to the read without the condition is the account's
+(`TestDAVReadRefusedWithoutCondition`).
+
 A computer can follow the server instead (`Config.FollowServer`, set only
 by `SetFollowServer`: Settings → Sync → This computer → Follows the
 server, `/api/davsync/follow-server`, or `magpie <webdav|s3|github>
@@ -210,6 +263,50 @@ describes it through `ServerFile`. Settings and the backend's `upload` command
 can replace it with this computer's setup, keeping the old file first.
 HTML and XML are not offered for replacement. GitHub diagnostics name the
 repository and `magpie github upload`, rather than WebDAV's recovery path.
+
+A WebDAV write over a whole backup never goes straight to the real name
+when the server can help it (`dav.put`). The sealed backup goes up as
+`magpie.magpie-backup.<head>.part`, named by its head so no other write
+shares it, is checked whole there, and is moved over the real file (`MOVE`,
+`Overwrite: T`). A write cut off on the way leaves the last whole backup in
+place, and the writer's next sync removes the temporary file
+(`state.ended`, `dav.dropTemp`). A move can't carry `If-Match`, so the real
+file's version is asked (HEAD, else PROPFIND's getetag) before the upload,
+and the write is told blind (`version.Blind`, as S3's). Only an ETag the
+MOVE answered is taken as the write's version, as only the PUT's is for a
+straight write; with none, the next sync reads the file in full. When the
+version isn't the one read, the write goes straight with `If-Match`, and a
+412 is another computer's write as before. A first write (no version read)
+goes straight, as there is no backup to keep. A server that answers MOVE as
+not allowed or not done, or that tells no version, is written straight from
+then on; `version.NoMove` keeps that, so later writes go up once
+(`TestCutUploadKeepsTheLastBackup`, `TestNoMoveServerIsWrittenStraight`).
+
+A file cut short under the real name (a server written straight, or one
+written by a magpie before the move) is rebuilt, without a stop, by the
+computer that wrote it. Each write first saves `state.Sending`: a hash of
+the sealed file up to its `"data"` key (the salt and nonce before it tie it
+to that one write), those bytes themselves (`Begin`), its size, and the
+version it is written over. A write that ends clears it, and so do a read
+of the server's file whole, a 412, and Upload. When the next sync reads a
+damaged file that is shorter than that write and begins with its head, or
+is a beginning of the head, or is empty, the write was cut off: magpie quit
+mid-upload, as an update does (#8129, a 52.7 MB backup on fnOS kept at
+13 MB), or the line dropped and the server kept nothing (Koofr, a 0-byte
+file, char1es_lu on X). The bad file is kept in the sync folder (an empty
+one isn't), and the merge is made again from the cached copy of the version
+written over, or, for a cut first write, written again as from an empty
+server. A state saved before `Begin` was kept takes a short file that
+begins like a backup. A damaged file that is a prefix of the cached copy
+this computer last read is rebuilt the same way. Any other computer still
+stops on it, as it can't tell what the file held
+(`TestSyncHealsAWriteCutOffByQuitting`, its "killed" case with only the
+state saved as the write began, `TestSyncHealsAFirstWriteCutOffByQuitting`,
+`TestSyncHealsACutLeftEmptyOrInsideTheHead`). One case is left: a write of
+this computer's that never reached the server, then another computer's
+write cut short, before this computer read the file whole again; it is
+taken for this computer's own and rebuilt over (`TestAWholeReadEndsTheWriteRecord`
+holds the record's end).
 
 A local file that is there but can't be read is unknown, never empty or the
 defaults. `backup.Collect` stops on an unreadable providers.json (with its groups
@@ -243,7 +340,8 @@ it does, and take it back.
   own, the server keeps the others' (a first computer puts none of it up,
   which a joining one reads as `unset`). The Settings form shows
   Providers (with their API keys under it), Settings, Agents' models,
-  Library and Memory; Profiles, Usage and Sign-ins sit under a folded
+  Library and Memory; Profiles, Usage, Sign-ins and the agents' own
+  settings sit under a folded
   Advanced, open when one of them is set away from its default. The form
   sends a part's choice only when it is off or was off, so saving an old
   setup leaves it nil. The setup text carries the choice, and the CLI's
@@ -263,7 +361,12 @@ it does, and take it back.
   `parts` is empty and Settings shows “Nothing to sync”. `Plan.Token` hashes
   what the sync would do. `SyncPreviewed(token)` runs only while a new plan
   has the same token. Otherwise it returns `ErrPlanChanged` and the GUI
-  shows the new plan. A preview from the form (`PreviewWith`) is of the
+  shows the new plan. A preview reads the server's file as a sync does:
+  only if it changed since the last sync, with the cached copy standing in
+  when it didn't. `SyncPreviewed`'s check keeps the file it read
+  (`state.justRead`, never saved), and its sync asks for that version
+  conditionally rather than reading it again, so a changed file is read
+  twice, not three times (`TestPreviewReadsAsASync`). A preview from the form (`PreviewWith`) is of the
   unsaved setup, and its Save and sync is
   the form's ordinary save, without a token. Reached by Settings → Sync →
   Preview a sync, the form's Preview, `/api/davsync/preview`,
@@ -279,6 +382,64 @@ it does, and take it back.
   local change, and that whole part goes up. `/api/davsync/undo-sync`,
   Settings → Sync → Undo the last sync, `magpie <kind> undo-sync`.
   Restore's Undo (`davsync/undo`) is unchanged: it undoes a Restore.
+
+## The library's skills and MCP servers, and other systems' paths
+
+GenevaVelm7852 on X: one library on Ubuntu and on Windows 11, whose skills
+and MCP servers name each system's paths. Two parts to it:
+
+- **Paths, every bundle.** What comes in is fitted to this computer in
+  `library.Put` ([`mcp_os.go`](../../internal/library/mcp_os.go),
+  [`skill_os.go`](../../internal/library/skill_os.go)), the way `KeepOwn`
+  keeps a computer's own settings. A server start written for the other
+  system (`C:\…`, `x.exe`, `cmd /c …` on a Mac or Linux; `/usr/…` on
+  Windows) never replaces one this computer runs, nor does its own start
+  written the other system's way; a path in another computer's home is
+  read in this one's when the file is there; a new `cmd /c x` server
+  comes in as `x` on a Mac or Linux. A folder skill whose folder isn't
+  here keeps this computer's folder (the same path in this home, or the
+  one it had). What came in is kept as `Server.Shared` / `Skill.Shared` and
+  carried on in place of this computer's, so neither computer sends its
+  own back over the other's (`TestServersLinuxIntoWindows`,
+  `TestServersWindowsIntoLinux`, `TestServerPathInOtherHome`,
+  `TestSkillFolderBetweenSystems`, `TestSkillFolderInOtherHome`). Not
+  fitted: hook commands and an MCP server's env values beyond a home path
+  (#8742).
+- **Left out, by choice.** `library.Bundle.Without` names the parts a
+  bundle leaves out (`PartSkills`, `PartMCP`; [`carry_parts.go`](../../internal/library/carry_parts.go)),
+  and `Put` leaves this computer's of those as they are, so an empty list
+  never reads as every one removed. A bundle that leaves one out is sealed
+  as envelope version 2 (`sealVersion`); version 1, every file made before
+  and every whole one since, reads as before, and a magpie before this
+  refuses version 2 as "made by a newer magpie" rather than removing
+  skills or servers. Every surface has the switch, on unless turned off:
+  - Sync: `Config.Skills`, `MCP` (`*bool`, nil yes), under the form's
+    Advanced while Library is ticked; `set skills=no mcp=no` in the CLI.
+    This computer's choice, never in the setup text. A computer that
+    leaves a part out neither reads nor writes it: `keepServersOwn` puts
+    the server's part back into what goes up, and the file says `Without`
+    only when every writer left it out. The preview names no item of it.
+    `state.LibHere` records the choice; a part turned back on joins by
+    name both ways (`library.Joined`, `turnedOn`): the server's come here,
+    this computer's go up, this computer's winning a shared name, and the
+    rest of the library is the newer side's as before
+    (`TestSyncLeavesMCPOut`, `TestSyncFirstWriterLeftMCPOut`,
+    `TestSyncSkillsOffAndBackOn`).
+  - Export and Import: an Advanced fold under the ticks (`skills`, `mcp` in
+    `/api/backup/{export,import}`); `magpie backup|restore --no-skills
+    --no-mcp`. Import leaves this computer's of a part not ticked, from a
+    whole file too (`TestBackupLeavesLibraryParts`,
+    `TestBackupLibraryPartsRoutes`, `TestBackupRestoreLibraryPartsCLI`).
+  - Back up by itself: `AutoConfig.NoSkills`, `NoMCP`, the "Skills and MCP
+    servers" row (`/api/autobackup/set {skills, mcp}`). The backup made
+    before a restore is whole, so its undo puts all of it back
+    (`TestAutoBackupLeavesLibraryParts`).
+  The GUI is checked by `sync-library-parts.test.cjs`.
+- **Files already on a server** are version 1 and whole. Nothing changes
+  until a computer turns a part off: its own stays, and the server's goes
+  on for the others. Not handled: a part turned back on brings back what
+  another computer deleted meanwhile, since there is no record of a
+  deletion while the part was off.
 
 ## Backups by themselves
 
@@ -520,6 +681,60 @@ switch that anyone with the file and the passphrase can use those accounts.
   leaves nothing out (`TestSyncSignInsExcept`, `TestSignInsExcept`,
   `sync-signins-except.test.cjs`; `magpie webdav set sign-ins-except=claude`).
 
+## Agents' own settings, when picked
+
+@Elizabe38532427 on X asked for Claude Code's and Codex's own settings to
+go with a sync. [`library.CollectAgentFiles`](../../internal/library/agent_files.go)
+reads Claude Code's `settings.json`, Codex's `config.toml` and Pi's
+`settings.json` as leaf keys (`AgentFile`, `AgentKey`), and
+`PutAgentFiles` writes them in. Each place picks them on its own: Sync's
+**Agents' own settings** under Advanced (`Config.AgentFiles`, `set
+agent-settings=yes`), Export's **With the agents' own settings**
+(`backup.WithAgentFiles`), both off by default, and Import's **Bring in the
+agents' own settings too**, on, since a file has them only when it was made
+with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
+
+- **Never carried.** Codex's auth.json and Claude's `.credentials.json` are
+  never read. A key named for a secret (`secretPath`), a value that looks
+  like one (`secretText`: `Bearer`, `Basic` or what redact's scrubber
+  masks) and any object holding
+  either are left out, with the credential helpers (`apiKeyHelper`,
+  `awsAuthRefresh`, `otelHeadersHelper`…). So is what magpie writes and
+  works out again on each computer: Claude's `env` and model keys, and a
+  status line that runs magpie; Codex's `model*`, base URLs, profiles,
+  providers and its status line feature; Pi's default provider and model.
+  A status line of the user's own goes as its command; the script it runs
+  is not copied. Any value naming magpie, its
+  data folder or the gateway's address is left out (`namesMagpie`), judged
+  after the home folder is taken out of it, so a home named like magpie
+  doesn't taint every path. What the Library carries (hooks, MCP servers,
+  plugins, skills) and what belongs to one computer (Codex's `projects`,
+  Pi's packages) are left out too. The rules are applied again as the
+  keys are put in (`TestPutAgentFilesChecksAgain`), so an older or crafted
+  file brings none of it.
+- **Home.** A value under the home folder is carried with the home taken
+  out and is put back under the other computer's home, in its separators.
+  A command line is carried as written.
+- **Put in, never taken out.** A key the incoming copy lacks stays here, a
+  key here that magpie keeps (its model, its env) is never written, and a
+  permission list (`permissions.allow`, `deny`, `ask`,
+  `additionalDirectories`) is the union of both, sorted, so two computers
+  settle. A key the incoming copy has and this computer has otherwise takes
+  the incoming value. Before a file is written it is copied to
+  `<magpie>/backups/<stamp>/<agent>/` (the newest 30 are kept); the import
+  result names that folder. JSONC comments and TOML layout outside the
+  changed keys are kept (`edit.KV`). A file that can't be parsed is left as
+  it is and reported (`Problems`), and an agent with no folder here gets no
+  file (`TestPutAgentFilesMerges`, `TestPutAgentFilesNoAgentNoFile`).
+- **Sync.** `agentfiles` is a part of its own, listed by `c.parts()` only
+  with the switch on, so a computer with it off neither sends nor takes
+  them, keeps the server's, and is never told it left them out. The newer
+  side wins the part as with any other; a computer that brings them in
+  sends the union back up, so both end with each other's keys, and a
+  second sync sends nothing (`TestSyncAgentFiles`). The preview lists them
+  per key and never as removed, since nothing here is taken out. Undo puts
+  back no file: the copies in the backups folder are the way back.
+
 ## GitHub constraints and errors
 
 - The repository must exist and be private: `prepare` refuses one whose
@@ -660,6 +875,13 @@ entries, an older bundle with no list keeps this computer's, and a library
 with none hashes as before (`TestSyncHooks`, `TestNoHooksHashAsBefore`,
 `TestBackupFileCarriesHooks`).
 
+The groups the user made of the skills go too (`library.Bundle.SkillGroups`,
+#8410): the receiving computer takes them in place of its own and keeps
+only the skills it has, an older bundle with no list keeps this computer's,
+and a library with none hashes as before. A library with groups is a change
+at its first sync after the upgrade, which carries them (`TestSyncSkillGroups`,
+`TestNoSkillGroupsHashAsBefore`, `TestBackupFileCarriesSkillGroups`).
+
 billion-context's own config, `billion-context.json` (`library.Bundle.Bili`,
 see [library](library.md)), goes in the library part by sync and backup file
 alike: the text as written, comments kept, with magpie's summary recipe at
@@ -753,9 +975,9 @@ dependencies may need installing again there
 ## Verification
 
 ```sh
-go test -tags nogui ./internal/davsync
+go test -tags nogui ./internal/davsync ./internal/library ./internal/backup
 go test -tags nogui ./internal/cli -run 'TestGitHubCmd|TestWebdavCmd|TestS3Cmd|TestCommitAsArg'
-node --test internal/gui/tests/github-sync.test.cjs internal/gui/tests/sync-commit-as.test.cjs internal/gui/tests/s3-sync.test.cjs internal/gui/tests/sync-other-kind.test.cjs internal/gui/tests/sync-follow-server.test.cjs
+node --test internal/gui/tests/github-sync.test.cjs internal/gui/tests/sync-commit-as.test.cjs internal/gui/tests/s3-sync.test.cjs internal/gui/tests/sync-other-kind.test.cjs internal/gui/tests/sync-follow-server.test.cjs internal/gui/tests/sync-agentfiles.test.cjs
 ```
 
 `TestGitHubEmptyRepository` covers the first encrypted backup initializing an

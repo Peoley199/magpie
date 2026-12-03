@@ -45,7 +45,13 @@ const groupUsage = `usage:
                                           classify-prompt="<text>" (your own instructions to the classifier on
                                           telling the intents apart, in place of magpie's; it still answers with
                                           the intent's number; empty keeps magpie's),
+                                          classify-image=yes (the classifier, when it takes images, is shown the
+                                          first image of the message made small, 384 px, sent to its provider;
+                                          classify-image=no, the default, tells it how many there are),
                                           pick=<model> (routing=manual, every request to that one of its models),
+                                          review=<model> (the member that checks the others' final answers before
+                                          the agent has them, and answers again one it finds wrong; those answers
+                                          don't stream; none turns it off),
                                           fast=<m1>[,m2…] (the models sent in their vendor's fast mode; empty for none),
                                           ultra=<m1>[,m2…] (those of them sent in the faster Ultrafast mode of a ChatGPT
                                           account that offers it, priority otherwise; each is made fast too; empty for none),
@@ -165,6 +171,7 @@ const groupUsage = `usage:
        magpie group set deepseek-anywhere routing=cheap  # the provider it costs least on now first (DeepSeek's off-peak hours)
        magpie group set free-pool routing=drain          # one account until it is used up, then the next, never back
        magpie group set checkins routing=expiring        # free quota first, the soonest to expire first; paid only when none is left
+       magpie group set checkins routing=free-cheap      # free quota first, the soonest to expire first; then the cheapest paid
        magpie group set mixed routing=fit                # the smallest context window that holds the request first; the big ones kept for long requests
        magpie group pick opus-anywhere copilot/claude-opus-5.5
        magpie claude group/opus-anywhere`
@@ -187,6 +194,7 @@ var routingNames = []struct {
 	{provider.Drain, "drain", []string{"until-used-up", "use-up", "sticky"}},
 	{provider.PaceDrain, "pace-drain", []string{"pace-then-drain", "expiry-one-by-one"}},
 	{provider.FreeExpiring, "expiring", []string{"free-expiring", "free-expiry", "free-soonest", "soonest-free"}},
+	{provider.FreeCheapest, "free-cheap", []string{"free-cheapest", "free-then-cheapest", "free-then-cheap"}},
 	{provider.SmallFirst, "fit", []string{"small-first", "smallest-first", "small-context-first", "context"}},
 	{provider.Manual, "manual", []string{"pick", "picked", "pinned"}},
 }
@@ -606,6 +614,17 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 			// the user's own instructions to the classifier, in place of
 			// magpie's (sloceanxc on X); empty keeps magpie's
 			g.ClassifyPrompt = strings.TrimSpace(v)
+		case "classify-image", "classifyimage", "classifier-image":
+			// the first image of a turn's message shown to the classifier,
+			// made small, when it takes images; no tells it the count
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "yes", "on", "true":
+				g.ClassifyImage = true
+			case "no", "off", "false", "":
+				g.ClassifyImage = false
+			default:
+				err = fmt.Errorf("classify-image=yes (the classifier shown the message's first image, made small, when it takes images) or classify-image=no, not %q", v)
+			}
 		case "fast":
 			// the members sent in their vendor's fast mode, as they are in
 			// the group
@@ -660,8 +679,17 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 			// manual then
 			g.Pick, err = pickMember(g.Members, v)
 			g.Routing = provider.Manual
+		case "review":
+			// the member that reviews the others' final answers; none or
+			// empty turns it off
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "", "none", "off":
+				g.Review = ""
+			default:
+				g.Review, err = pickMember(g.Members, v)
+			}
 		default:
-			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, fast, weight, listed; magpie group help)", k)
+			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, review, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, classify-image, fast, weight, listed; magpie group help)", k)
 		}
 		if err != nil {
 			return err
@@ -1346,6 +1374,9 @@ func showGroup(g provider.Group) error {
 		kv("routing", routingName(g.Routing))
 	}
 	kv("stays", staysName(g.Affinity))
+	if g.Review != "" {
+		kv("review", g.Review+muted.Render("  checks the others' final answers; review=none turns it off"))
+	}
 	if g.Unlists {
 		kv("listed", "no"+muted.Render("  its models are offered through the group alone; listed=yes lists them too"))
 	}
@@ -1424,6 +1455,9 @@ func showGroup(g provider.Group) error {
 	}
 	if g.ClassifyPrompt != "" {
 		kv("classify-prompt", g.ClassifyPrompt+muted.Render("  the classifier's instructions, in place of magpie's"))
+	}
+	if g.ClassifyImage {
+		kv("classify-image", "yes"+muted.Render("  the classifier, when it takes images, is shown the message's first image, made small"))
 	}
 	if u := groupUses()[g.ID]; len(u) > 0 {
 		kv("used by", green.Render(strings.Join(u, ", ")))

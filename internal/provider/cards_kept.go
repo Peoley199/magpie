@@ -34,7 +34,7 @@ func accountCard(agent string) cardFace {
 	case "claude":
 		return cardFace{"Claude Code", "claude-color"}
 	case "codex":
-		return cardFace{"Codex", "codex-color"}
+		return cardFace{"ChatGPT", "codex-color"}
 	case "copilot":
 		return cardFace{"Copilot", "githubcopilot"}
 	case QoderCNID:
@@ -378,4 +378,37 @@ type keyReading struct {
 	split   []BalancePart
 	at      time.Time
 	seq     uint64 // quotaReading's, begun as it was asked
+}
+
+// PeerCards are the cards another magpie is told to weigh
+// (/v1/magpie/quotas/cards): CachedCards without the accounts here the
+// user left off (cardsToldPeers).
+func PeerCards(now time.Time) []SubscriptionQuota { return cardsToldPeers(CachedCards(now)) }
+
+// cardsToldPeers is cards without the accounts here the user left off. Routing
+// here never picks such an account, and a peer's RemoteSeat picks the
+// card with the most left, so its card would draw traffic to it (#8353).
+// A login merged under one user counts as on when any of them is; a card
+// with no login here (a key's, or one a chained magpie told) stays. The
+// Usage page and the status line keep every card.
+func cardsToldPeers(cards []SubscriptionQuota) []SubscriptionQuota {
+	ls := cardLogins()
+	if len(ls) == 0 {
+		return cards
+	}
+	on := make(map[string]bool, len(ls))
+	for _, l := range ls {
+		k := loginProvider(l) + "/" + strings.ToLower(l.User)
+		on[k] = on[k] || l.On
+	}
+	out := make([]SubscriptionQuota, 0, len(cards))
+	for _, q := range cards {
+		if q.From == "" && q.User != "" {
+			if enabled, found := on[q.Provider+"/"+strings.ToLower(q.User)]; found && !enabled {
+				continue
+			}
+		}
+		out = append(out, q)
+	}
+	return out
 }

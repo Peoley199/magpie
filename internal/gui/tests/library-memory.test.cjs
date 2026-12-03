@@ -22,7 +22,7 @@ const HOME = "/Users/mem";
 const library = {
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [{ id: "claude", name: "Claude Code", icon: "", instructions: `${HOME}/.claude/CLAUDE.md` }, { id: "codex", name: "Codex", icon: "", instructions: `${HOME}/.codex/AGENTS.md` }],
-  instructions: { shared: "", sets: [{ id: "default", name: "", active: true, text: "" }], agents: [] },
+  instructions: { shared: "", sets: [{ id: "default", name: "", on: true, text: "" }], agents: [] },
   foundServers: [], projects: [], foundSkills: [], skills: [], servers: [],
 };
 const at = (d) => `2026-11-0${d}T10:00:00Z`;
@@ -294,15 +294,23 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 1);
           const guessed = page.locator(`${view} .lib-mems .lib-mem`).first();
           assert.match(await guessed.textContent(), /Codex/);
+          // and the list says agents don't use these until kept, in the
+          // reader's language (af3g453f on X took them for memories in use)
+          const note = page.locator(`${view} .lib-memreview`);
+          assert.equal(await note.count(), 1);
+          if (lang === "en") assert.equal(await note.textContent(), "Agents don't use these until you keep them or a second conversation says the same.");
+          else assert.doesNotMatch(await note.textContent(), /Agents don't/);
           await guessed.click();
           await page.locator(`${view} .lib-memdetail .lib-acts button`).nth(1).click();
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 0);
+          assert.equal(await note.count(), 0, "the note stays over an empty list");
           s = sent.findLast((x) => x.path === "/api/memory");
           assert.deepEqual(s.body, { id: "m3", status: "active" });
 
           // deleted, on a second click
           await page.locator(`${view} .lib-memstatus .opt`).first().click();
           await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-mems .lib-mem").length === 4);
+          assert.equal(await page.locator(`${view} .lib-memreview`).count(), 0, "In use has the To review note");
           await page.locator(`${view} .lib-mems .lib-mem`, { hasText: "Never push" }).click();
           const del = page.locator(`${view} .lib-memdetail .danger`);
           await del.click();

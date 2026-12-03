@@ -204,7 +204,9 @@ func sessionsSearchTo(w io.Writer, args []string) error {
 		y, m, d := time.Now().In(loc).Date()
 		since = time.Date(y, m, d-(o.days-1), 0, 0, 0, 0, loc)
 	}
-	found, err := sessions.SearchSaidSince(ctx, needle, o.agent, since, o.limit)
+	// the session an agent runs this from is left out: it holds what the
+	// agent was just told, not an earlier session (plugins#1878)
+	found, err := sessions.SearchSaidSince(ctx, needle, o.agent, since, o.limit, sessions.CallersOf(os.Getenv)...)
 	if errors.Is(err, sessions.ErrNoWords) {
 		return fmt.Errorf("nothing to search for: the words need a letter or digit\n%s", sessionsSearchUsage)
 	}
@@ -305,7 +307,7 @@ func findSession(ref string) (sessions.Session, error) {
 		if !sessions.Reads(agent) {
 			return sessions.Session{}, fmt.Errorf("%w: magpie sessions read on %s allows it", sessions.ErrNotRead, agent)
 		}
-		if s, found := sessions.Find(agent, id); found {
+		if s, found := sessions.FindOne(agent, id); found {
 			return s, nil
 		}
 		return sessions.Session{}, fmt.Errorf("no session %s (magpie sessions search finds them)", ref)
@@ -323,7 +325,7 @@ func findSession(ref string) (sessions.Session, error) {
 		if !sessions.Reads(have[0].Agent) {
 			return sessions.Session{}, sessions.ErrNotRead
 		}
-		if s, found := sessions.Find(have[0].Agent, have[0].ID); found {
+		if s, found := sessions.FindOne(have[0].Agent, have[0].ID); found {
 			return s, nil
 		}
 		return have[0], nil

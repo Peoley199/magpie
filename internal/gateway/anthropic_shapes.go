@@ -138,7 +138,7 @@ func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 		}
 	}
 	// the display as forwardOnce sends it: a budget turned adaptive asks one
-	if d := gjson.GetBytes(adaptiveThinking(body), "thinking.display"); d.Exists() {
+	if d := gjson.GetBytes(s.thinkingAsTaken(p, body), "thinking.display"); d.Exists() {
 		if displayRefused.Match(errBody) {
 			mark(shapeDisplay)
 		} else if displayValueRefused.Match(errBody) && !knownDisplay(d.String()) {
@@ -148,7 +148,7 @@ func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 	if turnEffortRefused.Match(errBody) && hasTurnEffort(body) {
 		mark(shapeTurnEffort)
 	}
-	if safeguardsRefused.Match(errBody) && gjson.GetBytes(body, "safeguards").Exists() {
+	if safeguardsRefused.Match(errBody) && topGet(body, "safeguards").Exists() {
 		mark(shapeSafeguards)
 	}
 	if deferredRefused.Match(errBody) && hasDeferredTools(body) {
@@ -199,6 +199,9 @@ func (s *Server) sentShapes(p provider.Provider, body []byte) []byte {
 	if deferredOutUpFront(p, provider.Anthropic, sent) {
 		sent = withoutDeferredTools(sent)
 	}
+	if declaresDeferred(p, provider.Anthropic) {
+		sent = withToolsDeclared(sent)
+	}
 	return sent
 }
 
@@ -239,13 +242,13 @@ func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 	if !s.fits(p.ID, shapeTurnSystem, provider.Anthropic) {
 		body = withSystemOnTop(body)
 	}
-	if !s.fits(p.ID, shapeSafeguards, provider.Anthropic) && gjson.GetBytes(body, "safeguards").Exists() {
+	if !s.fits(p.ID, shapeSafeguards, provider.Anthropic) && topGet(body, "safeguards").Exists() {
 		body = withoutFields(body, "safeguards")
 	}
 	if !bodyHas(body, `"display"`) && !bodyHas(body, `"output_config"`) {
 		return body
 	}
-	if d := gjson.GetBytes(body, "thinking.display"); d.Exists() {
+	if d := topGet(body, "thinking").Get("display"); d.Exists() {
 		all := !s.fits(p.ID, shapeDisplay, provider.Anthropic)
 		if all || !knownDisplay(d.String()) && !s.fits(p.ID, shapeDisplayNew, provider.Anthropic) {
 			body = withDisplay(body, all)
@@ -269,7 +272,7 @@ func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 // user's own fields for the provider go on after this, so a display they
 // put there themselves is sent.
 func withoutForeignDisplay(body []byte) []byte {
-	if !bodyHas(body, `"display"`) || !gjson.GetBytes(body, "thinking.display").Exists() {
+	if !bodyHas(body, `"display"`) || !topGet(body, "thinking").Get("display").Exists() {
 		return body
 	}
 	m := modelOf(body)
@@ -343,7 +346,7 @@ func withoutTurnEffort(body []byte) []byte {
 			continue
 		}
 		delete(m, "output_config")
-		if r := gjson.GetBytes(raw, "role").String(); r == "system" && emptyContent(gjson.GetBytes(raw, "content")) {
+		if r := topGet(raw, "role").String(); r == "system" && emptyContent(topGet(raw, "content")) {
 			continue
 		}
 		b, err := marshalPlain(m)
@@ -373,11 +376,11 @@ func withSystemOnTop(body []byte) []byte {
 	var moved []any // text blocks for the top-level system
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		if gjson.GetBytes(raw, "role").String() != "system" {
+		if topGet(raw, "role").String() != "system" {
 			out = append(out, raw)
 			continue
 		}
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		switch {
 		case c.Type == gjson.String && c.String() != "":
 			moved = append(moved, map[string]any{"type": "text", "text": c.String()})
@@ -474,12 +477,12 @@ func withoutDeferredTools(body []byte) []byte {
 	}
 	have := make(map[string]bool, len(v.Tools))
 	for _, tool := range v.Tools {
-		have[gjson.GetBytes(tool, "name").String()] = true
+		have[topGet(tool, "name").String()] = true
 	}
 	tools := v.Tools
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		if !c.IsArray() {
 			out = append(out, raw)
 			continue
@@ -658,7 +661,7 @@ func withRefsSaid(body []byte) []byte {
 	}
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		if !c.IsArray() {
 			out = append(out, raw)
 			continue
@@ -854,7 +857,7 @@ func withRefsAsText(body []byte) []byte {
 	named := map[string]bool{}
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
-		c := gjson.GetBytes(raw, "content")
+		c := topGet(raw, "content")
 		if !c.IsArray() {
 			out = append(out, raw)
 			continue
@@ -923,7 +926,7 @@ func withRefsAsText(body []byte) []byte {
 	toolsChanged := false
 	tools := make([]json.RawMessage, 0, len(v.Tools))
 	for _, t := range v.Tools {
-		if !named[gjson.GetBytes(t, "name").String()] || !gjson.GetBytes(t, "defer_loading").Exists() {
+		if !named[topGet(t, "name").String()] || !topGet(t, "defer_loading").Exists() {
 			tools = append(tools, t)
 			continue
 		}
@@ -943,6 +946,74 @@ func withRefsAsText(body []byte) []byte {
 		fields["tools"] = tools
 	}
 	return withFields(body, fields)
+}
+
+// placeholderTool is the tool Claude Code keeps on the list while tool
+// search is on: "Reserved placeholder that keeps deferred tool loading
+// active; never call this tool.", marked defer_loading. Only an endpoint
+// that loads tools in place reads it so.
+const placeholderTool = "DeferredToolPlaceholder"
+
+// declaresDeferred is a provider sent Claude Code's deferred tools
+// declared (withToolsDeclared) on its Anthropic API: a plugin's whose
+// config hook doesn't say its upstream takes them in place (#7350). A
+// plugin speaks Messages to magpie whatever its vendor reads, and one
+// that writes the tools into its vendor's prompt (Devin's) is never
+// refused for them, so no refusal could teach magpie.
+func declaresDeferred(p provider.Provider, to provider.Protocol) bool {
+	return to == provider.Anthropic && p.IsPlugin() && !p.PluginTakesDeferred()
+}
+
+// withToolsDeclared is body with Claude Code's deferred tools declared, as
+// a translated route declares them: every tool on the list without
+// defer_loading, the placeholder left out, a definition carried inline (a
+// tool_addition's, a ToolSearch answer's) on the list, the deferred-tool
+// blocks out, and a tool_result's tool_reference as the text saying the
+// tool is loaded (toolLoadedText). Each tool a search loads changes the
+// list, as it does on a Chat route. A body with none is sent as it was.
+func withToolsDeclared(body []byte) []byte {
+	body = withRefsAsText(withoutDeferredTools(body))
+	if !bodyHas(body, `"defer_loading"`) && !bodyHas(body, `"`+placeholderTool+`"`) {
+		return body
+	}
+	var v struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(body, &v) != nil || len(v.Tools) == 0 {
+		return body
+	}
+	tools := make([]json.RawMessage, 0, len(v.Tools))
+	changed := false
+	for _, t := range v.Tools {
+		if topGet(t, "name").String() == placeholderTool {
+			changed = true
+			continue
+		}
+		if !topGet(t, "defer_loading").Exists() {
+			tools = append(tools, t)
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(t, &m) != nil {
+			return body
+		}
+		delete(m, "defer_loading")
+		nt, err := marshalPlain(m)
+		if err != nil {
+			return body
+		}
+		tools = append(tools, nt)
+		changed = true
+	}
+	if !changed {
+		return body
+	}
+	if len(tools) == 0 {
+		// only the placeholder was offered: no tools at all, and no
+		// tool_choice naming one
+		return withoutFields(body, "tools", "tool_choice")
+	}
+	return withFields(body, map[string]any{"tools": tools})
 }
 
 // deferredOutUpFront is a provider sent no deferred-tool block from the

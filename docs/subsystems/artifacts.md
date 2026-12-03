@@ -197,13 +197,18 @@ published file can take) the gateway serves, for `/a/<id>/` only:
   has no such letter (a Chinese title); `no-cache`, since a new version
   may retitle it;
 - `app-sw.js` (`AppWorkerJS`), with `Service-Worker-Allowed: /a/<id>/`.
-  It handles the app's window opening only (a navigation to a document)
-  and answers it from navigation preload. It never fetches the window
-  itself: a worker's fetch goes as `Sec-Fetch-Dest: empty`, where the
-  gateway serves the page alone, not the shell. When magpie can't be
-  reached it answers a page saying so in magpie's language (the
-  browser's with `system`), which tries again every 3s. A browser with no
-  navigation preload goes to the network as before.
+  It answers window and frame navigations from navigation preload, so
+  reloading the viewer or its live-updating iframe consumes the one
+  preload instead of cancelling it and requesting the iframe a second
+  time (#8060, so2liu). Only the window gets the offline page; a failed
+  iframe stays a failed navigation instead of showing the window's
+  replacement. It never fetches the window itself: a worker's fetch goes
+  as `Sec-Fetch-Dest: empty`, where the gateway serves the page alone,
+  not the shell. A frame whose navigation has no preload is fetched by
+  the worker, and that page alone is what the frame shows. When magpie
+  can't be reached it answers a page saying so in magpie's language (the
+  browser's with `system`), which tries again every 3s. A browser with
+  no navigation preload goes to the network as before.
 
 Any other name there, or a pinned `/a/<id>@<n>/_api/…`, is not found. The
 shell links the manifest (newest only) and the icon (every version), its
@@ -811,6 +816,22 @@ them. The
 Library's settings stay on its first page (`builtinsState` takes the first
 `nav.page`).
 
+The tray panel's Agents tab shows the five newest under its list
+(`#panelArt`, [plugins/library/panelart.js](../../internal/gui/assets/plugins/library/panelart.js);
+asked on X by @WJaunita45604): each row is the page's glyph, its title
+cut to the panel's width and when it was last updated, and a click or
+Enter opens it in the browser as a row of the page does. *Open Artifacts*
+in its head opens the window on the page (`window/main?view=artifacts`).
+With none, or with the Library off (`data-feature="library"`, and then
+nothing is read), the section isn't there. It reads
+`GET /api/artifacts?recent=5` each time the panel is shown, at most once
+in two seconds: `recent` (held to 20) keeps the newest that many and
+leaves out an empty list's `agents`, so a show reads no Library
+(`TestArtifactsRecent`). What it shows is what the page shows, read from
+this computer. The section is the Agents tab's alone: `fit` counts it for
+that tab only, and app.css hides it on the others
+(`panel-artifacts.test.cjs`).
+
 `magpie artifacts` does the same in a terminal
 ([internal/cli/artifacts_cli.go](../../internal/cli/artifacts_cli.go)):
 the list (`--json` with every version's address, and `shared`),
@@ -895,7 +916,8 @@ The site:
   only as a SHA-256 hash, holds a version to 32 MB and 256 files, and each
   address (hashed, for an hour) to 30 creates and updates an hour.
 - The link is a page of the site's own: a slim bar with the title, a
-  link to magpie and Report, over a frame of the content host
+  link to magpie (its bird, `/img/magpie-small.svg` from the site, which
+  the bar's CSP lets in, beside the name) and Report, over a frame of the content host
   `a.usemagpie.ai/<id>/<version>/`, which serves the files under the same
   CSP sandbox as the gateway's pages (an opaque origin, so a page can't
   reach usemagpie.ai's cookies or storage). A content address opened as a
@@ -968,7 +990,10 @@ usemagpie.ai, so its visitors use it together
   remembers that it held data (`Share.Data`).
 - While shared, the data lives on the site: visitors read and write it
   there, under the page's rules. Visitors sign in on the link's page
-  (level `interact`, `guest: true`); one not signed in views (`view`).
+  (level `interact`); one not signed in views (`view`). A visitor who
+  gives only a name is a guest (`guest: true`), known by the key their
+  browser keeps. One who signs in by an emailed code is not
+  (`guest: false`) and has one id on every device (see below).
   The wrapper hands the frame a session (`hello`, then the token and
   the viewer), and the frame's store calls and room go to
   `/api/shares/<id>/rt/…`. The wrapper opens the frame with a random
@@ -984,6 +1009,27 @@ usemagpie.ai, so its visitors use it together
   a message is 64 KiB of UTF-8. Sign-ins and shares are counted apart,
   30 an hour from one address each. Taking a share down ends its
   object's data and the owners' keys and codes.
+- Email sign-in (`/api/visitors/email`, then `/email/verify`) is on
+  when the worker has the `EMAIL` binding (Cloudflare Email Service,
+  sent from noreply@usemagpie.ai); the session says it (`mail`), and
+  the wrapper shows the address field only then. An account is a
+  `visitors` row; `identities` maps (provider, subject) to it, so
+  another provider (GitHub, WeChat) is another row on the same
+  account. Email's subject is a hash of the lowercased address, which
+  is never kept, nor shown to the page (it sees id and name). A code
+  is six digits, kept as an HMAC under `LIVE_KEY` with a random
+  challenge the browser holds; it ends after ten minutes, five wrong
+  tries, a newer code for the address, or its use. Each device gets
+  its own key (`visitor_keys`); `DELETE /api/visitors/me` ends that
+  one. A guest who signs in to an address with no account yet carries
+  their id over, so what they wrote stays theirs; an address that has
+  an account gets that one. Whether an address has an account is
+  never said before its code is right: a new account's missing name is
+  answered only then, and the code is kept for the try with one.
+  Codes are held to 5 an hour per address
+  and 20 an hour per network address, checks to 60 an hour.
+  site/live.test.mjs covers it; site/signin.browser.mjs drives the
+  sheet in Chromium and WebKit, in each language, by hand.
 - `Unshare` takes the data back first, when a version declared `db`:
   `GET /api/shares/<id>/data` (the share's token, `{held, docs}`) and
   `RestoreDocs`, which replaces the store whole,
