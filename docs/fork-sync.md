@@ -7,7 +7,8 @@
 沉淀的操作手册，配套两个脚本：
 
 - `scripts/fork-sync.sh` — 调查→方案→合并→验证→（推送）→构建，一条命令跑完；
-- `scripts/fork-suite-compare.sh` — 合并头与合并前基线的红测试对照（判断"回归还是预存"）。
+- `scripts/fork-suite-compare.sh` — 历史上的红测试基线对照（判断"回归还是预存"）。11-12 起会卡住、
+  11-25 起改用"纯上游树复现"判回归，见 §三 第 2/3 条与 §六。
 
 ## 一、本机环境事实（先读）
 
@@ -46,16 +47,17 @@ bash scripts/fork-sync.sh --yes --push     # 全流程 + 推送 origin main
 bash scripts/fork-sync.sh --yes --suite    # 额外跑 45m 全量套件（本机一次只跑一个套件）
 bash scripts/fork-sync.sh --yes --push --install 'D:\magpie'   # 再替换桌面应用（留 .bak 档）
 bash scripts/fork-sync.sh --build-only --install 'D:\magpie'   # 不同步，只重建并安装当前头
-bash scripts/fork-suite-compare.sh /tmp/fork-suite.log         # 红测试：回归 vs 预存
 ```
 
 人工需要判断的只有两处（其余全自动）：
 
 1. **合并前**：脚本打印"调查报告"（双方领先数、fork 自有提交、文件重叠、上游是否已采纳指纹）。
    若显示零重叠或重叠不相交 → 直接放行；若上游已采纳某指纹 → 停下人工决策。
-2. **全量套件红时**：跑 `scripts/fork-suite-compare.sh`，凡"基线也红（签名一致）"或"上游新测试
-   在 Windows 的已知缺陷类"（symlink 权限 / loopback 句柄 / GOOS 守卫 / 跨测试 LOCALAPPDATA 污染 /
-   TempDir 文件锁）→ 放行；凡签名变化或无法归类 → 停下查因。
+2. **全量套件红时**：用 11-25 起的两条判据（**不要再跑 `scripts/fork-suite-compare.sh`**，
+   它从 11-12 起会卡在"同一个包在基线上重跑"）：
+   (1) 失败包与上游**逐字节相同**（`git diff --quiet upstream/main..HEAD -- <pkg>`，0 输出即为相同）——
+   这样的包不可能由 fork 引起；(2) 剩下的（fork 改过的 `internal/gateway`）把红测试放到
+   **纯上游 worktree** 上复现（见下面第 3 条）。两条满足其一 → 放行；都不满足 → 停下查因。
 3. **判"是不是我们的问题"的终极一招**：把同一个测试放到**纯上游**树上跑。上游没有 fork 的任何提交，
    在那里还红就与 fork 无关——比跑整包基线快得多，且结论更硬：
 
