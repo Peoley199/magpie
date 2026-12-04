@@ -582,6 +582,87 @@ Windows 文件模式断言（`TestKeptCallsHoldNoText`、`TestBridgeGuarded`：`
 只打印 `Binary file (standard input) matches`，终端摘要不可用；12-04 起脚本改成
 `grep -a` 并打印失败包数与顶层红测试数。
 
+### 12-04（v0.1.5450→v0.1.5545，**258 提交**；20 包 154 红，0 回归）
+
+**拉取**：HTTPS + 本机代理一次拉完（~2 分钟；远端真实头先
+`git ls-remote upstream refs/heads/main` 核对为 `d13028ad2`）。调查：upstream 领先 258、
+fork 领先 47，文件重叠仍是 `docs/subsystems/gateway-routing.md`、
+`docs/subsystems/provider-plugins.md`、`internal/gateway/anthropic_shapes.go`、
+`internal/gateway/gateway.go`，指纹上游侧一个都没有，dry-run 合并无冲突。
+
+**合并**：无冲突，合并头 `b219b6165`。上游也改了 fork 拥有的 `anthropic_shapes.go`、
+`gateway.go` 与两份子系统文档，都自动合并成功。合并后逐项复核指纹：`zcodeWorkDir`
+（`workdir.go:46`；`callerForms` `:73`、`turnForms` 的 `<system-reminder>` `:88`）、
+`workPlace` 仍读 `ToolResult`（`workdir.go:122`）、`zcodeStartPlan` 调用点仍在
+`gateway.go:7871` 的 forwardOnce 里（`fitUserBetas` 之后），
+`systemTextOf`／`withoutZCodeSystem`（`anthropic_shapes.go:751,763,807`）都在，上游侧
+`git grep` 仍为空。`go build ./...`、`gofmt -l .`（干净）、`go vet ./...`、fork 的网关测试
+（0.890s）全绿。
+
+**额外验了 code-standards 的跨系统项**（脚本只跑原生）：`GOOS=linux go vet -tags nogui ./...`、
+`GOOS=windows go vet ./...`、`go build .`、`GOOS=linux go build -tags nogui .`、
+`GOOS=windows go build .` 全部通过。`go test -tags nogui ./...` **没跑**（同一台机一次一个
+套件；合并进来的 Go 代码与上游 `d13028ad2` 逐字节相同、上游 CI 跑过；fork 的 Go delta 本轮
+零改动，已被默认 tag 的全量套件覆盖）。
+
+**套件**：开始后先把 `/tmp/fork-suite.log` 复制为 `/tmp/fork-suite-1204.log`（11-28/12-03 的
+教训：下一次运行会覆盖它），再用 `grep -a` 统计。结果：98 个包 ok、20 个包 FAIL、
+**154 个顶层红测试**（含子测试的 `--- FAIL` 行共 206 行；按测试函数所在包归属：
+internal/library 54、internal/agent 35、internal/gui 27、internal/gateway 11、plugin 7、
+claudetui 4、sessions 3、其余零散，合计 154）。
+
+**回归判定**（11-25 起的两条硬判据）：
+1. 20 个失败包里 19 个与上游**逐字节相同**（`git diff --quiet upstream/main..HEAD -- <pkg>`，
+   fork 只改 `internal/gateway`），红不可能由 fork 引起；
+2. `internal/gateway` 的 11 个红**全部在纯上游 `d13028ad2` 树上复现**：10 个以同一 `-run`
+   一次复现、签名相同；`TestMaskedRecordKeepsSentAndBack` 在纯上游**单跑也红**，签名同样是
+   记录里 `Sent:` 为空（与 `-run 'TestMasked'` 一组跑反而绿——测试顺序相关的上游隔离缺陷，
+   不是回归）。
+
+| 测试 | 签名 |
+| --- | --- |
+| `TestClaudeAsRootEnv` | `want [… "IS_SANDBOX=1"]`：断言 Linux 行为 |
+| `TestSweepBridgeProjectsTakesOnlyTheBridgesFolders` | `symlink …: A required privilege is not held by the client` |
+| `TestOpenAIProviderTurnsGoOverWebSocketByDefault`、`TestOpenAIProviderSocketOffNeverDials` | **真实请求到 api.openai.com**：`401 … Incorrect API key provided: sk-oai`（`Resolve` 的假上游在这两例里没生效，上游测试隔离缺陷） |
+| `TestRelay*` 4 个 socket | `200, a reply without its end: : keepalive`（固定等待；Windows 上 relay 的回复流不结束） |
+| `TestOpenAIImagesKeepProxyAlive` | 真实请求 `api.openai.com`：`EOF` / `tls: handshake failure` |
+| `TestStepFunReasoningFormat`（本轮唯一新面孔） | **真实请求到 StepFun**：`401 … StepFun: Incorrect API key provided`——上游测试触网 |
+| `TestMaskedRecordKeepsSentAndBack` | 记录里 `Sent:` 空；纯上游单跑同红、与 `TestMasked` 组同跑转绿，顺序相关的隔离缺陷 |
+
+其余 18 个包的红全部落在与上游逐字节相同的代码里（已知类：`git push` 的
+`exit status 0xc0000005`、WSL/symlink 权限、Windows 文件模式断言、Bun 1.3.14 对
+`git+file:///` 的崩溃、`%AppData%`、TempDir 文件锁、分配上限、Windows 路径断言、
+上游自己的守卫如 `TestEveryAgentInLibrary`／`TestEveryFieldLabelHasTUIZh`）。
+结果：**0 回归**。
+
+**GUI 套件与站点生成器**：`git diff --quiet upstream/main..HEAD -- internal/gui` 与
+`-- site` 都为空（本轮 fork delta 不含这些树，上游 CI 跑过 GUI 的 Playwright 套件），
+故都没有另跑；文档改动只在 `docs/`（不是 `site/public/docs` 的页面，不进
+`docs-index.sums`／搜索索引）。
+
+**构建配方修正（本轮发现）**：`fork-sync.sh` 的构建还是 10-30 的配方
+（只 `production,comlauncher`、只 amd64），而 `release-windows` 后来加了 `assets-pack`
+（11-11）、`conpty-pair`（11-16）、`grpcnotrace`（11-28）并改成双架构——12-03 装进
+`D:\magpie` 的不是发布等价物。`ae4145f0f` 把脚本和本文 §一/§七/§八 对齐到当前
+`release-windows`，并让脚本自己校验 PE subsystem=2 与 `VersionInfo.FileVersion`。
+本轮 `--suite` 先按旧配方装过一次（`v0.1.5545-48`，121,101,312 字节）；修正后按
+`--build-only --install` 重建换成发布等价构建。
+
+**构建与安装**：`v0.1.5545-50-g95ae9eead`（114,719,744 字节，PE subsystem=2，
+resources 0.1.5545；`assets-pack` + `conpty-pair`（ConPTY 1.25.260930003）+ 双架构
+winres 做齐，tag 组 `production,comlauncher,packedassets,conptypair,grpcnotrace`；
+比旧配方的 121.1MB 小 6.4MB，来自 grpcnotrace/packedassets）。`dist/` 同时产出
+`magpie-windows-arm64.exe`（105,264,640 字节）与 `magpie-cli.exe`（100,912,640 字节）。
+应用正在跑，改名法装上 `D:\magpie`，旧版留档
+`.bak-v0.1.5545-48-gb219b6165`（即上面那个旧配方构建）。运行中的进程仍服务旧构建，
+要从托盘退出再启动，新版本才接手。
+
+**推送**：合并 `c944fb8d1..b219b6165` 已 fast-forward 推上（默认 ssh 一次成功）；
+配方修正 `ae4145f0f`、12-03 更正 `95ae9eead` 与本记录随后一起推送。
+
+**上游在套件/构建期间又前进了**（`d13028ad2→107d2dd3b`）。按"记录落在已测试的合并头"
+收尾：推送头是 `b219b6165` 加 docs/scripts 提交，这些新提交留给下一轮合并。
+
 ## 四、远端仓库的处理
 
 - **推送**：`git push origin main`，永远是 fast-forward（合并方式保证不改写历史）。禁止 rebase
