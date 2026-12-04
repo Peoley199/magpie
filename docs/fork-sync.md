@@ -16,7 +16,7 @@
 | 直连 github.com:443 / proxy.golang.org 被墙 | git 网络命令加 `-c http.proxy=http://127.0.0.1:7897`；go 命令加 `HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=...`。代理端口读注册表 `HKCU\...\Internet Settings\ProxyServer`（当前 7897）；`JAVA_TOOL_OPTIONS` 里的 7892 无进程监听，别用 |
 | Windows CI/上游 CI 只编译 `_test.go` 不运行 | 上游自带的 Windows-only 测试缺陷（symlink 权限、Keychain、loopback 句柄、GOOS 守卫缺失）在本地全量跑时会红，**绝大多数不是回归**——判回归必须跑基线对照 |
 | 本机 Bun 1.3.14 < 1.4.2 | `TestZCodeStartPlanTakesNoSystem`、`TestPluginToldWhereTheAgentWorks` 等插件端到端测试自动 SKIP，属已知限制 |
-| 本机无 make/gcc | 构建见 §七：桌面应用直接 `go build -tags production,comlauncher -H windowsgui`，不需要 make，也不需要 cgo |
+| 本机无 make/gcc | 构建见 §七：桌面应用按 `release-windows` 的完整配方直接 `go build -tags production,comlauncher,packedassets,conptypair,grpcnotrace -H windowsgui`（前置 assetpack/conpty-pair/winres），不需要 make，也不需要 cgo |
 
 ## 二、fork 的自有提交（合并时必须保留的指纹）
 
@@ -618,27 +618,39 @@ upstream/main..HEAD -- <pkg>`，0 输出即为相同）。凡满足其一即与 
 
 ## 七、桌面版构建与安装（D:\magpie）
 
-**桌面应用必须按 Makefile 的 `release-windows` 构建**，不是普通 `go build`：
+**桌面应用必须按 Makefile 的 `release-windows` 构建**，不是普通 `go build`。
+2026-12-04 起脚本与本节都对齐当前的 `release-windows`（`Makefile:156-164`）；
+10-30 写的旧配方（只 `production,comlauncher`、只 amd64、不带打包/ConPTY/grpcnotrace）
+从那以后不再是发布等价物——11-11 加的 `packedassets`、11-16 加的 `conptypair`、
+11-28 加的 `grpcnotrace`（`LEAN`）都没跟上：
 
 ```
+go run ./build/assetpack internal/gui/assets internal/gui/assets.zip   # assets-pack
+go run ./build/conpty                                                  # conpty-pair（首次要代理访问 nuget.org）
 go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json \
-    --arch amd64 --out rsrc --file-version 0.1.2119 --product-version 0.1.2119
-CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" \
-    -o internal/update/launcher-amd64.com ./internal/update/launcher
-CGO_ENABLED=0 go build -tags production,comlauncher -trimpath \
-    -ldflags="-s -w -X main.version=$(git describe --tags --always) -H windowsgui" \
-    -o dist/magpie-windows-amd64.exe .
+    --arch amd64,arm64 --out rsrc --file-version <NUMVER> --product-version <NUMVER>
+for arch in amd64 arm64; do
+  CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -buildvcs=false -ldflags="-s -w" \
+      -o internal/update/launcher-$arch.com ./internal/update/launcher
+  CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build \
+      -tags production,comlauncher,packedassets,conptypair,grpcnotrace -trimpath \
+      -ldflags="-s -w -X main.version=$(git describe --tags --always) -H windowsgui" \
+      -o dist/magpie-windows-$arch.exe .
+done
 rm -f rsrc_windows_*.syso internal/update/launcher-*.com
 ```
 
-四个关键点，漏掉任何一个产物都不对：
+CLI 对应 `release-cli` 的 tag 组：`nogui,packedassets,conptypair,grpcnotrace`。
+
+关键点，漏掉任何一个产物都不对：
 
 | 要素 | 作用 | 怎么验 |
 | --- | --- | --- |
-| `-H windowsgui` | GUI 子系统，否则启动会弹控制台窗口 | PE 头 subsystem 必须是 **2**（3=console） |
+| `-H windowsgui` | GUI 子系统，否则启动会弹控制台窗口 | PE 头 subsystem 必须是 **2**（3=console）；脚本现用 PowerShell 读 PE 头校验 |
 | `comlauncher` tag | 把 COM launcher 嵌进 exe（开机/快捷方式路径） | `internal/update/com_embed_windows_*.go` |
-| go-winres | 图标 + 文件版本资源（资源管理器里显示 0.1.2119） | PowerShell `VersionInfo.FileVersion` |
-| `-tags production` | 生产构建（与发布版一致） | 未带时二进制明显偏小/功能不同 |
+| go-winres | 图标 + 文件版本资源（资源管理器里显示版本号） | PowerShell `VersionInfo.FileVersion`；脚本校验与前缀 `NUMVER` 一致 |
+| `production,comlauncher,packedassets,conptypair,grpcnotrace` | 与发布版同 tag 组：packedassets 把 UI 打成 zip 内嵌（体积/启动），conptypair 给 Windows 10 自带微软 ConPTY（#5205；Windows 11 本可用系统版），grpcnotrace 是 `LEAN` | 未带时二进制偏大/行为不同，编译不报错——只能对照 Makefile 的 tag 列表 |
+| `assetpack` / `conpty-pair` 前置 | 生成 `internal/gui/assets.zip` 与 `internal/conptypair/<arch>/`（均被 .gitignore 忽略；conpty 已有完好文件就不下载） | 缺它们时带对应 tag 会编译失败（embed 找不到文件） |
 
 **可复现性已实测**：在 `14d97a93` 上用上面这组命令重建，得到 60,389,888 字节，与用户原来
 `D:\magpie\magpie-windows-amd64.exe` 大小完全一致（说明命令就是发布流程的那一组）。新头
@@ -670,6 +682,15 @@ cp dist/magpie-windows-amd64.exe magpie-windows-amd64.exe
 ```
 # fork 修复核心测试（最快闸门）
 HTTPS_PROXY=http://127.0.0.1:7897 go test ./internal/gateway -run 'TestWithoutZCodeSystem|TestWorkDir|TestClaudeMem|TestZCodeStartPlan' -count=1
-# 全量（LESSONS：-timeout 45m，tee 落盘，一次一个套件）
+# 全量（LESSONS：-timeout 45m，tee 落盘，一次一个套件；grep 一律带 -a）
 HTTPS_PROXY=http://127.0.0.1:7897 go test -timeout 45m ./... 2>&1 | tee /tmp/full-suite.log
+grep -acE '^FAIL\s' /tmp/full-suite.log        # 失败包数
+grep -acE '^--- FAIL: ' /tmp/full-suite.log    # 顶层红测试数
+# 跨系统编译与 vet（code-standards 的验收项；交叉编译不编译 _test.go，vet 会）
+go vet ./...; GOOS=linux go vet -tags nogui ./...; GOOS=windows go vet ./...
+go build .; GOOS=linux go build -tags nogui .; GOOS=windows go build .
+# 纯上游复现（11-25 起判回归用；跑完清理）
+git worktree add /tmp/up upstream/main
+(cd /tmp/up && go test ./internal/gateway -run '^TestX$' -count=1)
+git worktree remove --force /tmp/up && git worktree prune
 ```

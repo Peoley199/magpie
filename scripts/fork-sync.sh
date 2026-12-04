@@ -120,10 +120,14 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>" || die "merge failed"
 
   if [ "$RUN_SUITE" -eq 1 ]; then
     step "6b. full suite (45m, log kept)"
-    env "${GOPW[@]}" go test -timeout 45m ./... 2>&1 | tee /tmp/fork-suite.log | grep -E '^(FAIL|ok)' | tail -5
-    if grep -qE '^FAIL' /tmp/fork-suite.log; then
-      echo "suite has reds — run scripts/fork-suite-compare.sh to tell regressions"
-      echo "from pre-existing Windows reds before pushing"
+    # Keep the log whole: tee to a file, and read it back with grep -a.
+    # A NUL byte in test output makes plain grep say "Binary file matches"
+    # and swallow the summary (11-12, 12-03).
+    env "${GOPW[@]}" go test -timeout 45m ./... 2>&1 | tee /tmp/fork-suite.log | grep -aE '^(FAIL|ok)' | tail -5
+    if grep -aqE '^FAIL' /tmp/fork-suite.log; then
+      echo "suite reds: $(grep -acE '^FAIL\s' /tmp/fork-suite.log) packages, $(grep -acE '^--- FAIL: ' /tmp/fork-suite.log) top-level tests"
+      echo "(the log is whole in /tmp/fork-suite.log; judge regressions with"
+      echo "docs/fork-sync.md's two criteria, not scripts/fork-suite-compare.sh)"
     fi
   fi
 }
@@ -136,28 +140,51 @@ build() {
   NUMVER=$(printf '%s' "${VERSION#v}" | sed -E 's/^([0-9]+(\.[0-9]+)*).*/\1/')
   mkdir -p dist
   if [ "$(go env GOOS)" = "windows" ]; then
-    # The Makefile's release-windows build: icon and version resources from
-    # build/windows/winres.json, the COM launcher embedded, and the GUI
-    # subsystem (-H windowsgui) so no console window opens. A console build
-    # is NOT what the desktop app is; check with the PE subsystem.
+    # The Makefile's release-windows build, step for step (Makefile:156-164):
+    # the UI packed into one zip (assets-pack), the ConPTY pair a Windows 10
+    # release carries (conpty-pair, #5205), icon and version resources for
+    # both arches from build/windows/winres.json, the COM launcher embedded,
+    # the GUI subsystem (-H windowsgui) so no console window opens, and the
+    # release's tags production,comlauncher,packedassets,conptypair,
+    # grpcnotrace. A console build is NOT what the desktop app is; check
+    # with the PE subsystem. The 10-30 recipe (production,comlauncher only,
+    # amd64 only) stopped being release-equivalent on 11-11/11-16/11-28.
+    env "${GOPW[@]}" go run ./build/assetpack internal/gui/assets internal/gui/assets.zip \
+      || die "assets-pack failed"
+    env "${GOPW[@]}" go run ./build/conpty \
+      || die "conpty-pair failed (it fetches from nuget.org; needs the proxy)"
     env "${GOPW[@]}" go run github.com/tc-hib/go-winres@v0.3.3 make \
-        --in build/windows/winres.json --arch amd64 --out rsrc \
+        --in build/windows/winres.json --arch amd64,arm64 --out rsrc \
         --file-version "$NUMVER" --product-version "$NUMVER" \
       || die "go-winres failed (it needs the proxy to download)"
-    CGO_ENABLED=0 env "${GOPW[@]}" go build -trimpath -buildvcs=false -ldflags="-s -w" \
-        -o internal/update/launcher-amd64.com ./internal/update/launcher || die "launcher build failed"
-    CGO_ENABLED=0 env "${GOPW[@]}" go build -tags production,comlauncher -trimpath \
-        -ldflags="-s -w -X main.version=$VERSION -H windowsgui" -o dist/magpie-windows-amd64.exe . \
-      || die "Windows GUI build failed"
+    local arch
+    for arch in amd64 arm64; do
+      CGO_ENABLED=0 env "${GOPW[@]}" GOOS=windows GOARCH=$arch go build -trimpath -buildvcs=false -ldflags="-s -w" \
+          -o "internal/update/launcher-$arch.com" ./internal/update/launcher \
+        || die "launcher ($arch) build failed"
+      CGO_ENABLED=0 env "${GOPW[@]}" GOOS=windows GOARCH=$arch go build \
+          -tags production,comlauncher,packedassets,conptypair,grpcnotrace -trimpath \
+          -ldflags="-s -w -X main.version=$VERSION -H windowsgui" \
+          -o "dist/magpie-windows-$arch.exe" . \
+        || die "Windows GUI build ($arch) failed"
+    done
     rm -f rsrc_windows_*.syso internal/update/launcher-*.com
     ./dist/magpie-windows-amd64.exe --version || die "the built GUI binary does not run"
-    echo "built dist/magpie-windows-amd64.exe ($VERSION, resources $NUMVER)"
+    # The release's two promises, checked rather than assumed: PE subsystem 2
+    # (GUI; 3 is a console window) and the version resources winres wrote.
+    local pe sub ver
+    pe="$(cygpath -w "$PWD/dist/magpie-windows-amd64.exe" 2>/dev/null || echo "$PWD/dist/magpie-windows-amd64.exe")"
+    sub=$(powershell -NoProfile -Command "\$b=[IO.File]::ReadAllBytes('$pe'); \$p=[BitConverter]::ToInt32(\$b,60); [BitConverter]::ToUInt16(\$b,\$p+92)" 2>/dev/null)
+    [ "$sub" = "2" ] || die "the GUI binary's PE subsystem is '${sub:-unreadable}', not 2 (GUI)"
+    ver=$(powershell -NoProfile -Command "(Get-Item '$pe').VersionInfo.FileVersion" 2>/dev/null)
+    case "$ver" in "$NUMVER"*) ;; *) die "resources say version '$ver', not $NUMVER" ;; esac
+    echo "built dist/magpie-windows-amd64.exe ($VERSION, resources $NUMVER, PE subsystem 2)"
   else
     env "${GOPW[@]}" go build -tags production -trimpath \
         -ldflags="-s -w -X main.version=$VERSION" -o dist/magpie.exe . || die "GUI build failed"
     echo "built dist/magpie.exe ($VERSION)"
   fi
-  CGO_ENABLED=0 env "${GOPW[@]}" go build -tags nogui -trimpath \
+  CGO_ENABLED=0 env "${GOPW[@]}" go build -tags nogui,packedassets,conptypair,grpcnotrace -trimpath \
       -ldflags="-s -w -X main.version=$VERSION" -o dist/magpie-cli.exe . || die "CLI build failed"
   ./dist/magpie-cli.exe --version || die "the built CLI does not run"
 
