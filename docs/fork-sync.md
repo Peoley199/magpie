@@ -1,9 +1,9 @@
 # Fork 同步与构建手册（Peoley199/magpie）
 
 本 fork 的上游是 `yetone/magpie`（remote 名 `upstream`），fork 自己的改动长期保留在上游之外。
-本文是 2026-10-30／10-31／11-01／11-05／11-06／11-07／11-11／11-12／11-16／11-22／11-25／11-28／12-03 几轮同步（7499ebb5→cd10dfbe 700 提交、
+本文是 2026-10-30／10-31／11-01／11-05／11-06／11-07／11-11／11-12／11-16／11-22／11-25／11-28／12-03／12-04 几轮同步（7499ebb5→cd10dfbe 700 提交、
 →cdf8151a 40、→ffa07395 4、→f7f2d75f 149、→380032cda 11、→854fc8161 237、→6abacd46c 827、
-→84ad780b6 110、→665b9aff1 180、→db0f2f20d 554、→2bb201162 288、→f9807c5e8 766、→8df7885d4 5、→700f4127e 541、→e6f4af3f9 133、→00bfddac0 406、→23d98df11 919）
+→84ad780b6 110、→665b9aff1 180、→db0f2f20d 554、→2bb201162 288、→f9807c5e8 766、→8df7885d4 5、→700f4127e 541、→e6f4af3f9 133、→00bfddac0 406、→23d98df11 919、→d13028ad2 258）
 沉淀的操作手册，配套两个脚本：
 
 - `scripts/fork-sync.sh` — 调查→方案→合并→验证→（推送）→构建，一条命令跑完；
@@ -501,7 +501,12 @@ with the version of Windows you're running`（可执行架构不匹配），
 **推送**：`git push origin main` fast-forward（`2945a9f5e..1fda56925`），
 默认 ssh 通道一次成功。
 
-### 12-03（v0.1.5022→v0.1.5450，**919 提交**；20 包 149 红，0 回归）
+### 12-03（v0.1.5022→v0.1.5450，**919 提交**；20 包 159 红，0 回归）
+
+> 12-04 复核更正：本节原写 149 红（提交 `c944fb8d1` 的信息同），当天日志的实际数字是
+> **159 个顶层红测试**（按包归属求和 1+39+1+1+1+4+1+1+9+29+54+6+1+1+5+1+1+1+1+1）；
+> 原「新增 23 个新面孔」的举例把旧面孔混了进去；`workdir.go:114` 应为 `:122`；
+> 「上游在套件期间没有前进」和「直写文件，没有接管道」两条都不实。逐条已在下文改正。
 
 **拉取**：HTTPS + 本机代理一次拉完（~2 分钟，未触发 11-22 记的掐断；远端真实头先
 `git ls-remote upstream refs/heads/main` 核对为 `23d98df11`）。`fork-sync.sh` 调查模式：
@@ -512,11 +517,12 @@ upstream 领先 919、fork 领先 45，文件重叠 `docs/subsystems/gateway-rou
 **合并**：无冲突，合并头 `9fb18b706`。上游也改了 fork 拥有的 `anthropic_shapes.go`、
 `gateway.go` 与两份子系统文档，都自动合并成功。合并后逐项复核指纹：`zcodeWorkDir` 仍在
 `callerForms` 与 `turnForms` 的 `<system-reminder>` 作用域里（`workdir.go:73,88`），
-`workPlace` 仍读 `ToolResult` 部件（`workdir.go:114`），`zcodeStartPlan` 调用点仍在
+`workPlace` 仍读 `ToolResult` 部件（`workdir.go:122`），`zcodeStartPlan` 调用点仍在
 `gateway.go:7655` 的 forwardOnce 里（`fitUserBetas` 之后），
 `systemTextOf`／`withoutZCodeSystem` 都在（`anthropic_shapes.go:727,739,783`）。
 `go build ./...`、`gofmt -l .`（干净）、`go vet ./...`、fork 的网关测试全绿。
-合并头相对上游的净 delta：`internal/gateway` 5 个文件 + docs 2 份 + scripts（共 12 个文件）。
+合并头相对上游的净 delta：`internal/gateway` 7 个文件（3 源码 + 1 fixture + 3 测试）
++ docs 3 份（含本文）+ scripts 2 个，共 12 个文件。
 
 **回归判定**（11-25 起的两条硬判据，纯上游树复现）：
 
@@ -537,19 +543,25 @@ upstream 领先 919、fork 领先 45，文件重叠 `docs/subsystems/gateway-rou
 | `TestRelay*` 4 个 socket | `200, a reply without its end: : keepalive`（固定等待 77s/233s；Windows 上 relay 的回复流不结束） |
 | `TestOpenAIImagesKeepProxyAlive` | `Post "https://api.openai.com/v1/images/generations": remote error: tls: handshake failure`（真实请求触网） |
 
-另还原出**套件里 159 个红测试逐个的归属包**（`--- FAIL` 行 + 章节顺序，结果见
-`python` 归属脚本，不必每次手数：内部/agent 39、internal/library 54、internal/gui 29、
-internal/gateway 9、claudetui 4、sessions 5、其余零散）。与上轮相比新增 23 个"上游本轮
-新面孔"，全部落在与上游逐字节相同的包里，属已知类：
-git 测试的 `exit status 0xc0000005`（10 个，`skillgit_test.go` 的 `git push`）、
-WSL/symlink 权限（8 个，`TestWSL*`）、Windows 文件模式断言（`TestKeptCallsHoldNoText`、
-`TestBridgeGuarded`：`kept file mode -rw-rw-rw-`）、
-Bun 1.3.14 对 `git+file:///` 的崩溃（`TestGitUpdate*` 2 个）、
-`TestEveryAgentInLibrary`（上游新 agent ds-bot 没有 Library 行——**上游自己漏的**）、
-`TestEveryFieldLabelHasTUIZh`（hermes 的 `profile:*` 缺中文，上游自己的守卫）、
-`TestHostRunsAsMagpieBun`（下载的 bun 1.4.2 架构不匹配）、
-分配上限 3 个（`TestLivePathNamedOnce`、`TestOwnOptionsKept`、
-`TestClaudeViaMagpieKept`）。结果：95 个包 ok、20 个包 FAIL、149 个红测试，**0 回归**。
+另还原出**套件里 159 个红测试逐个的归属包**（按源码搜索每个测试函数的所在包，
+别按 `FAIL` 行附近的顺序猜——多包并行输出不按包序：internal/agent 39、internal/library 54、
+internal/gui 29、internal/gateway 9、claudetui 4、sessions 5、其余零散，合计 159）。
+与上轮相比新增 **23 个上游本轮新面孔**：
+`TestAgyAppQuitOnMac`、`TestOpenMausBotBotsMoveToTheAPIEngine`、`TestOpenMausBotBotsMovedOnRestart`、
+`TestPIDesktopRestart`、`TestOpenAIImagesKeepProxyAlive`、`TestPluginPageScriptHashIsOfParsedText`、
+`TestCollectAgentFilesLeavesSecretsAndMagpie`、`TestPutAgentFilesMerges`、
+`TestBiliCollisionWindowsRetriesFailedVersion`、`TestGitInstallLeavesTheTypedTokenOut`、
+`TestGitSignInLeavesTheTypedTokenOut`、`TestWSLOmpProfilesGetTheirOwnLibraryTarget`、
+`TestRegroupGitKeepsRepoCase`、`TestRegroupGitKeepsRefCase`、`TestRegroupGitRejectsStaleFrom`、
+`TestGitProbeNotesAndBindsTheSameCopy`、`TestRegroupGitTracedFromLockOrCheckout`、
+`TestRegroupGitNotesOlderCopiesAndKeepsOtherSources`、`TestRegroupGitLeavesTheCheckoutsTokenOut`、
+`TestRemoteSkills`、`TestSameNameSkillKinds`、`TestKeptCallsHoldNoText`、`TestBridgeGuarded`。
+全部落在与上游逐字节相同的包里（判据 1 即与 fork 无关）；其中读到的签名属已知类：
+`git push` 的 `exit status 0xc0000005`（9 个 RegroupGit/Git* 用例）、
+WSL/symlink 权限（`TestWSLOmpProfilesGetTheirOwnLibraryTarget`、`TestSameNameSkillKinds`）、
+Windows 文件模式断言（`TestKeptCallsHoldNoText`、`TestBridgeGuarded`：`kept file mode -rw-rw-rw-`）。
+12-04 的套件把同一批面孔又跑了一遍，签名与归类见 12-04 节。结果：95 个包 ok、
+20 个包 FAIL、**159 个红测试**（提交信息里的 149 是笔误），**0 回归**。
 
 **构建与安装**：`v0.1.5450-46-g9fb18b706`（119,699,456 字节，PE subsystem=2，
 资源版本 0.1.5450；比上轮大 6.1MB），应用正在跑，改名法装上 `D:\magpie`，旧版留档
@@ -557,12 +569,18 @@ Bun 1.3.14 对 `git+file:///` 的崩溃（`TestGitUpdate*` 2 个）、
 新版本才接手。
 
 **推送**：`git push origin main` fast-forward（`83f040336..9fb18b706`），
-默认 ssh 通道一次成功。推送头就是套件跑过的合并头（上游在套件期间没有前进）。
+默认 ssh 通道一次成功。推送头是套件跑过的合并头；上游在 12-03 套件期间其实前进了
+3 个提交（`b7b166d52`、`e3a5cc059`、`5783c3dd0`），推送后又有 `18ce2cf15`——这 4 个
+没有被当轮测试，12-04 合并时一并带上（在本轮 258 个提交之内）。
 
 **本轮脚本记录**：`fork-sync.sh --yes --push --suite --install 'D:\magpie'` 一条命令跑完
-调查→合并→验证→45m 套件→构建→安装→推送，exit 0。日志
-`/tmp/fork-sync-20261203-083019.log`，套件日志 `/tmp/fork-suite.log`。
-第 6b 步照 11-28 的教训直写文件，没有接管道。
+调查→合并→验证→45m 套件→构建→安装→推送，exit 0。**exit 0 只表示流程跑完**，套件是红的
+（159 个顶层红测试），0 回归由上面的两条判据得出。同步日志
+`/tmp/fork-sync-20261203-083019.log` 保留；套件日志 `/tmp/fork-suite.log` 已被 12-04 的
+运行覆盖（教训：跑完先复制成带日期的名字）。第 6b 步仍然走
+`tee | grep | tail -5`，日志文件本身完整，但 grep 没带 `-a`，撞上输出里的 NUL 字节后
+只打印 `Binary file (standard input) matches`，终端摘要不可用；12-04 起脚本改成
+`grep -a` 并打印失败包数与顶层红测试数。
 
 ## 四、远端仓库的处理
 
